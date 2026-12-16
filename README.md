@@ -2,7 +2,7 @@
 
 Creates a multi-tiled interface that links to different folders throughout your filesystem or even network drives. Instead of digging through Explorer windows, you drag images (and videos/audio) onto a folder tile, or onto a folder tree, and they're filed there in the background.
 
-**Current version:** 3.4.0 · single file (`image-sorter.py`) · Python + PySide6 only
+**Current version:** 3.5.0 · single file (`image-sorter.py`) · Python + PySide6 only
 
 ## Run it
 
@@ -32,6 +32,7 @@ Switch with the toolbar buttons or **Ctrl+I**.
 - **Left:** the images *and videos* sitting in your source folders (Desktop and Downloads by default), shown large. Step through them with the arrow keys, the mouse wheel, or Prev/Next.
 - **Videos** play right in the viewer (muted and looping, with Play/Pause, mute and a time readout). Click the video or press Space to pause. A filter switches between Images & videos, Images only, Videos only, or All media, which adds audio files such as `.wav` and `.mp3`.
 - **Right:** every destination folder and its subfolders as a tree, with a filter box. Hovering over a collapsed folder while dragging opens it.
+- **New folder:** select a folder in the tree and click **New folder**, or right-click it and choose **New subfolder here…**. The subfolder is created on disk right away and selected, ready to drop onto. Names Windows doesn't allow are caught first.
 - Drag the big image onto a folder and it's filed. The next image appears automatically.
 - **Single / Multiple toggle:** show a grid of tiles: **9 by default (3×3)**, or pick 6, 12 or 16. Video tiles show a frame and their length. Click to select, **Ctrl+click** or Shift+click to select several, then drag them onto a folder together.
 - **Delete** (red trashcan button or the Delete key) sends the image to the Recycle Bin and moves on. Deleting several images always asks first.

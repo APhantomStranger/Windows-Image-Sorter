@@ -60,6 +60,9 @@ Highlights
       or 16 selectable): click a tile to
       select it, Ctrl+click (or Shift+click) to select several, then drag
       them onto a folder together; Prev/Next page 6 at a time.
+      "New folder" in the destinations header (or right-click a folder ->
+      New subfolder here) creates a real subfolder on disk inside the selected
+      folder and lists it immediately, selected and ready for drops.
       A red Delete button (or the Delete key) removes the image on screen
       from your computer - to the Recycle Bin on Windows - and moves on.
 
@@ -108,7 +111,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Image Sorter"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 MAX_FOLDERS = 200
 GROUP_MIME = "application/x-imagesorter-group"   # drag payload: a group id
 FOLDER_MIME = "application/x-imagesorter-folders"  # drag payload: folder ids (csv)
@@ -1423,6 +1426,7 @@ class GroupTile(QFrame):
 
     setPathRequested = Signal(object)
     openPathRequested = Signal(object)
+    newFolderRequested = Signal(object)
 
     def _menu(self, pos):
         menu = QMenu(self)
@@ -1430,6 +1434,8 @@ class GroupTile(QFrame):
         if self.group.path:
             menu.addAction("Open destination folder",
                            lambda: self.openPathRequested.emit(self.group))
+            menu.addAction("New folder on disk inside\u2026",
+                           lambda: self.newFolderRequested.emit(self.group))
         sub = menu.addAction("New subgroup\u2026",
                              lambda: self.newSubgroupRequested.emit(self.group))
         sub.setEnabled(self.can_nest)
@@ -2831,6 +2837,31 @@ def sort_source_images(items, how):
     return items
 
 
+WIN_RESERVED_NAMES = {"con", "prn", "aux", "nul",
+                      *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+WIN_BAD_CHARS = '<>:"/\\|?*'
+
+
+def folder_name_problem(name):
+    """Why `name` can't be a Windows folder name, or None if it's fine."""
+    n = (name or "").strip()
+    if not n:
+        return "Please type a folder name."
+    bad = sorted({c for c in n if c in WIN_BAD_CHARS or ord(c) < 32})
+    if bad:
+        shown = " ".join(c if ord(c) >= 32 else "?" for c in bad)
+        return f"A folder name can't contain these characters:  {shown}"
+    if n.endswith(".") or n.endswith(" "):
+        return "A folder name can't end with a dot or a space."
+    if n in (".", ".."):
+        return "That name isn't allowed."
+    if n.split(".")[0].strip().casefold() in WIN_RESERVED_NAMES:
+        return f"\u201c{n}\u201d is a name Windows reserves \u2014 please pick another."
+    if len(n) > 200:
+        return "That name is too long."
+    return None
+
+
 def fmt_duration(ms):
     s = max(0, int(ms or 0) // 1000)
     h, m, s = s // 3600, (s // 60) % 60, s % 60
@@ -3569,6 +3600,7 @@ class DestinationTree(QTreeWidget):
     collapsed branch while dragging expands it."""
     filesDropped = Signal(object, list)      # target payload dict, [paths]
     fileHereRequested = Signal(object)       # payload: file the current image here
+    newFolderRequested = Signal(object)      # payload: create a subfolder inside it
     openRequested = Signal(object)
     copyPathRequested = Signal(object)
 
@@ -3660,6 +3692,8 @@ class DestinationTree(QTreeWidget):
         has_path = bool(data.get("path"))
         a_file = m.addAction("File the current image here")
         a_file.setEnabled(has_path)
+        a_new = m.addAction("New subfolder here\u2026")
+        a_new.setEnabled(has_path)
         m.addSeparator()
         a_open = m.addAction("Open folder")
         a_open.setEnabled(has_path)
@@ -3671,6 +3705,8 @@ class DestinationTree(QTreeWidget):
         chosen = m.exec(self.viewport().mapToGlobal(pos))
         if chosen is a_file:
             self.fileHereRequested.emit(data)
+        elif chosen is a_new:
+            self.newFolderRequested.emit(data)
         elif chosen is a_open:
             self.openRequested.emit(data)
         elif chosen is a_copy:
@@ -4286,8 +4322,16 @@ class InteractivePanel(QWidget):
         self.dest_count_lbl.setObjectName("activeHint")
         rhead.addWidget(self.dest_count_lbl)
         rhead.addStretch(1)
+        self.new_folder_btn = QPushButton("\U0001F4C1  New folder")
+        self.new_folder_btn.setObjectName("newFolderBtn")
+        self.new_folder_btn.setToolTip(
+            "Create a new subfolder inside the selected folder \u2014 on disk \u2014 "
+            "and add it here right away.\nSelect the folder to create it in first "
+            "(or right-click a folder \u2192 New subfolder here\u2026).")
+        self.new_folder_btn.clicked.connect(lambda: self.new_folder())
+        rhead.addWidget(self.new_folder_btn)
         add_btn = QPushButton("+ Add")
-        add_btn.setToolTip("Add a destination folder (with all of its subfolders)")
+        add_btn.setToolTip("Add another drive or folder (with all of its subfolders)")
         add_btn.clicked.connect(self.win.add_folder)
         rhead.addWidget(add_btn)
         choose_btn = QPushButton("Choose\u2026")
@@ -4311,6 +4355,8 @@ class InteractivePanel(QWidget):
         self.tree = DestinationTree()
         self.tree.filesDropped.connect(self._on_tree_drop)
         self.tree.fileHereRequested.connect(self._file_current_into)
+        self.tree.newFolderRequested.connect(self.new_folder)
+        self.tree.currentItemChanged.connect(lambda *_a: self._update_new_folder_btn())
         self.tree.openRequested.connect(lambda d: self.win.open_in_explorer(d["path"]))
         self.tree.copyPathRequested.connect(lambda d: self.win._copy_path(d["path"]))
         rv.addWidget(self.tree, 1)
@@ -5251,6 +5297,7 @@ class InteractivePanel(QWidget):
             self.tree.addTopLevelItem(empty)
         if self.dest_filter.text().strip():
             self.apply_filter(self.dest_filter.text())
+        self._update_new_folder_btn()
 
     def apply_filter(self, text):
         q = (text or "").strip().casefold()
@@ -5287,6 +5334,55 @@ class InteractivePanel(QWidget):
             self.win.settings["interactive_hidden_roots"] = dlg.hidden_keys()
             self.win._save()
             self.refresh_destinations()
+
+    # ---------------- new folder ----------------
+    def _update_new_folder_btn(self):
+        d = DestinationTree.payload(self.tree.currentItem())
+        self.new_folder_btn.setEnabled(bool(d and d.get("path")))
+
+    def _ask_folder_name(self, parent_name):
+        """Prompt for the new folder's name (split out so tests can stub it)."""
+        name, ok = QInputDialog.getText(
+            self, "New folder", f"New folder inside \u201c{parent_name}\u201d:")
+        return name if ok else None
+
+    def new_folder(self, data=None):
+        """Create a subfolder on disk inside the chosen destination and select it."""
+        data = data or DestinationTree.payload(self.tree.currentItem())
+        if not data or not data.get("path"):
+            QMessageBox.information(
+                self, "New folder",
+                "Click the folder you want the new folder to go inside first, then "
+                "press \u201cNew folder\u201d again.")
+            return None
+        made = self.win.new_folder_dialog(data["kind"], data["id"], ask=self._ask_folder_name)
+        if made:
+            self.select_destination(*made)
+        return made
+
+    def select_destination(self, kind, oid):
+        """Select (and reveal) a group/folder in the tree."""
+        self.refresh_destinations()
+        target = None
+        stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            it = stack.pop()
+            d = DestinationTree.payload(it)
+            if d and d["kind"] == kind and d["id"] == oid:
+                target = it
+                break
+            stack.extend(it.child(i) for i in range(it.childCount()))
+        if target is None:
+            return None
+        if target.isHidden() and self.dest_filter.text():
+            self.dest_filter.clear()          # don't hide what was just made
+        p = target.parent()
+        while p is not None:
+            p.setExpanded(True)
+            p = p.parent()
+        self.tree.setCurrentItem(target)
+        self.tree.scrollToItem(target)
+        return target
 
     def save_state(self):
         self.win.settings["interactive_split"] = [int(s) for s in self.splitter.sizes()]
@@ -5745,6 +5841,8 @@ class MainWindow(QMainWindow):
             gt.filesDroppedOnGroup.connect(self.handle_group_file_drop)
             gt.setPathRequested.connect(self.set_group_path)
             gt.openPathRequested.connect(self.open_group_path)
+            gt.newFolderRequested.connect(
+                lambda g: self.new_folder_dialog("group", g.id))
             gt.validate_drop = self._can_reparent
             self.group_tiles[group.id] = gt
         else:
@@ -6000,6 +6098,101 @@ class MainWindow(QMainWindow):
 
     def _selected_mappings(self):
         return [m for m in self.mappings if m.id in self.selected_ids]
+
+    # ---- new folder on disk (Interactive tree / group tile menu) ----
+    def new_folder_dialog(self, kind, oid, ask=None):
+        """Ask for a name and create that subfolder inside a destination.
+        Re-asks after a bad name; returns (kind, id) of the new item or None."""
+        parent = self._group_by_id(oid) if kind == "group" else self._mapping_by_id(oid)
+        if parent is None or not parent.path:
+            return None
+        ask = ask or (lambda pn: (lambda r: r[0] if r[1] else None)(QInputDialog.getText(
+            self, "New folder", f"New folder inside \u201c{pn}\u201d:")))
+        while True:
+            name = ask(parent.name)
+            if name is None:
+                return None
+            made, err = self.create_subfolder(kind, oid, name)
+            if made:
+                return made
+            QMessageBox.warning(self, "New folder", err)
+            if err.startswith("Couldn't") or "reach" in err:
+                return None                   # a disk problem: asking again won't help
+
+    def create_subfolder(self, kind, oid, name):
+        """Create `name` on disk inside a destination (a group with a folder path,
+        or a folder tile) and add it to the app immediately.
+        Returns ((new_kind, new_id), None) on success or (None, error_text)."""
+        parent = self._group_by_id(oid) if kind == "group" else self._mapping_by_id(oid)
+        if parent is None or not parent.path:
+            return None, "That destination has no folder on disk."
+        name = (name or "").strip()
+        problem = folder_name_problem(name)
+        if problem:
+            return None, problem
+        base = parent.path
+        if (_unc_host(base) and not is_path_reachable(base, timeout=3.0)) \
+                or not os.path.isdir(base):
+            return None, f"The folder can't be reached right now:\n{base}"
+        target = os.path.join(base, name)
+        norm = _norm_path(target)
+        if os.path.exists(target) and not os.path.isdir(target):
+            return None, f"There's already a file called \u201c{name}\u201d in that folder."
+        # already tracked? then it simply gets selected
+        gid_existing = self._find_group_id_by_path(norm)
+        if gid_existing:
+            return ("group", gid_existing), None
+        m_existing = next((m for m in self.mappings
+                           if m.path and _norm_path(m.path) == norm), None)
+        if m_existing:
+            return ("folder", m_existing.id), None
+        # turning a plain folder tile into a group (so it can hold subfolders)
+        parent_gid = parent.id if kind == "group" else None
+        depth_ok = True
+        if parent_gid:
+            depth_ok = self._group_depth(parent_gid) + 1 <= SCAN_MAX_GROUP_DEPTH
+        if not depth_ok and len(self.mappings) >= MAX_FOLDERS:
+            return None, f"You've reached the {MAX_FOLDERS}-folder limit."
+        existed = os.path.isdir(target)
+        if not existed:
+            try:
+                os.mkdir(target)
+            except OSError as e:
+                return None, f"Couldn't create the folder:\n{target}\n\n{e}"
+        if kind == "folder":
+            m = parent
+            parent_gid = self._make_group(m.name, m.group, path=m.path)
+            pg = self._group_by_id(parent_gid)
+            pg.color, pg.scanned = m.color, m.scanned
+            self.mappings = [x for x in self.mappings if x.id != m.id]
+            tile = self.tiles.pop(m.id, None)
+            if tile:
+                tile.setParent(None)
+                tile.deleteLater()
+            if self.active_id == m.id:
+                self.active_id = self.mappings[0].id if self.mappings else None
+            self.log(f"Turned folder tile \u201c{m.name}\u201d into a group so it can "
+                     f"hold subfolders")
+            depth_ok = self._group_depth(parent_gid) + 1 <= SCAN_MAX_GROUP_DEPTH
+        pg = self._group_by_id(parent_gid)
+        lst = self.settings.get("ignored_scan_paths") or []
+        if norm in lst:                       # an explicit create overrides an old removal
+            self.settings["ignored_scan_paths"] = [p for p in lst if p != norm]
+        if depth_ok:
+            new_id = self._make_group(name, parent_gid, path=target)
+            self._group_by_id(new_id).scanned = pg.scanned
+            made = ("group", new_id)
+        else:                                 # deeper than groups go: a folder tile
+            mm = Mapping(id=uuid.uuid4().hex, name=name, path=target, group=parent_gid,
+                         color=pg.color, scanned=pg.scanned)
+            self.mappings.append(mm)
+            made = ("folder", mm.id)
+        self._after_change()
+        self.log(("Added existing folder " if existed else "Created new folder ")
+                 + f"\u201c{name}\u201d in {base}")
+        self.statusBar().showMessage(
+            f"New folder \u201c{name}\u201d is ready \u2014 drop files onto it.", 5000)
+        return made, None
 
     def _make_group(self, name, parent_pid, path=""):
         gid = uuid.uuid4().hex
@@ -7256,6 +7449,7 @@ QToolTip { background: #1f2532; color: #e5e7eb; border: 1px solid #2c3442; }
 #viewSeg { padding: 6px 12px; }
 #layoutToggle { padding: 6px 12px; font-weight: 700; }
 #mediaBtn { padding: 6px 10px; }
+#newFolderBtn { padding: 6px 10px; font-weight: 600; }
 #layoutToggle:checked { background: #1d4ed8; border: 1px solid #3b82f6; color: #ffffff; }
 #selCountLbl { color: #93c5fd; font-weight: 700; }
 #deleteBtn {
