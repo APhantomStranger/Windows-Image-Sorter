@@ -53,7 +53,11 @@ Highlights
       folder and its subfolders as a tree. Drag the big image onto a folder
       and it is filed in the background with exactly the same Move/Copy,
       collision, reachability, undo and logging rules as Original Mode.
-      A Single/Multiple toggle switches to a 3 x 2 grid: click a tile to
+      Videos show up too (Images & videos filter; audio optional): they play
+      muted and looped in the Single view, and grid tiles show a frame with
+      the duration. A playing video is always released before it is moved.
+      A Single/Multiple toggle switches to a grid (9 tiles by default; 6, 12
+      or 16 selectable): click a tile to
       select it, Ctrl+click (or Shift+click) to select several, then drag
       them onto a folder together; Prev/Next page 6 at a time.
       A red Delete button (or the Delete key) removes the image on screen
@@ -88,6 +92,12 @@ from PySide6.QtGui import (
     QPixmap, QImage, QPainter, QPainterPath, QDrag, QTextCursor,
     QImageReader, QMovie, QIcon, QPen,
 )
+try:  # video playback / frame grabs (PySide6 Addons, FFmpeg backend)
+    from PySide6.QtMultimedia import QMediaPlayer, QVideoSink, QAudioOutput
+    HAVE_MULTIMEDIA = True
+except Exception:  # pragma: no cover - minimal PySide6 installs
+    QMediaPlayer = QVideoSink = QAudioOutput = None
+    HAVE_MULTIMEDIA = False
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton, QLineEdit,
     QComboBox, QVBoxLayout, QHBoxLayout, QScrollArea, QLayout,
@@ -98,17 +108,18 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Image Sorter"
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 MAX_FOLDERS = 200
 GROUP_MIME = "application/x-imagesorter-group"   # drag payload: a group id
 FOLDER_MIME = "application/x-imagesorter-folders"  # drag payload: folder ids (csv)
 STAGE_MIME = "application/x-imagesorter-stage"     # drag payload: Interactive Mode image
 PREVIEW_MAX_SIDE = 3200   # Interactive Mode: decode big images down to this long side
 PREVIEW_CACHE = 10        # decoded big-view images kept in memory (current + neighbors)
-GRID_ROWS, GRID_COLS = 2, 3   # Interactive Mode "Multiple" view: up to 6 images at once
-GRID_SIZE = GRID_ROWS * GRID_COLS
-GRID_THUMB_SIDE = 900     # grid tiles decode smaller than the single view (memory)
-GRID_CACHE = 30           # decoded grid thumbnails kept (this page + next/prev pages)
+# Interactive Mode "Multiple" view sizes (rows, cols); 3 x 3 = 9 tiles by default
+GRID_SHAPES = [(2, 3), (3, 3), (3, 4), (4, 4)]
+DEFAULT_GRID = "3x3"
+GRID_THUMB_SIDE = 720     # grid tiles decode smaller than the single view (memory)
+GRID_CACHE = 56           # decoded grid thumbnails kept (this page + next/prev pages)
 RAW_READ_CAP = 80 * 1024 * 1024    # read at most this much of a RAW file for its preview
 RAW_SLICE_CAP = 40 * 1024 * 1024   # max bytes handed to the JPEG decoder per attempt
 BATCH_LIMIT = 10          # max folders addable in one "Add folders" session
@@ -147,9 +158,16 @@ IMAGE_EXTS = {
     ".orf", ".rw2", ".raf", ".pef", ".x3f",
 }
 
+# Video containers. Inside them the common codecs are H.264/AVC, H.265/HEVC,
+# VP8, VP9, AV1, MPEG-4 Part 2 (DivX/Xvid), MPEG-2, MPEG-1, WMV/VC-1, H.263,
+# Theora, Apple ProRes, Motion JPEG, Sorenson/FLV1, Avid DNxHD and RealVideo.
+# Filing never depends on the codec; previews use Qt Multimedia's decoders.
 VIDEO_EXTS = {
     ".mkv", ".mp4", ".mov", ".m4v", ".avi", ".wmv", ".flv", ".webm",
     ".mpg", ".mpeg", ".m2ts", ".mts", ".ts", ".3gp", ".3g2", ".ogv", ".vob",
+    ".asf", ".divx", ".xvid", ".f4v", ".rm", ".rmvb", ".mxf", ".ogm", ".qt",
+    ".dv", ".mod", ".tod", ".mjpeg", ".mjpg", ".mk3d", ".mpe", ".mpv", ".m2v",
+    ".h264", ".h265", ".hevc", ".avc", ".y4m", ".amv",
 }
 
 AUDIO_EXTS = {
@@ -183,7 +201,11 @@ DEFAULT_SETTINGS = {
     "interactive_hidden_roots": [],  # top-level group/folder ids hidden from the tree
     "interactive_split": [],         # remembered splitter sizes [left, right]
     "confirm_delete": False,         # ask before Interactive Mode's Delete button deletes
-    "interactive_layout": "single",  # "single" (one big image) | "multi" (up to 6)
+    "interactive_layout": "single",  # "single" (one big image) | "multi" (grid)
+    "interactive_grid": DEFAULT_GRID,  # grid shape "ROWSxCOLS": 2x3 | 3x3 | 3x4 | 4x4
+    "interactive_types": "visual",   # visual (images+videos) | images | videos | all
+    "video_muted": True,             # Single view plays videos muted until unmuted
+    "video_autoplay": True,          # Single view starts videos playing (looped)
 }
 
 
@@ -2745,9 +2767,30 @@ def default_source_dirs():
     return out
 
 
-def list_source_images(dirs):
-    """Image files sitting directly inside each source folder (not recursive).
-    Returns a list of dicts: path, name, src (folder), mtime, size."""
+SOURCE_TYPE_KINDS = {
+    "visual": ("image", "video"),
+    "images": ("image",),
+    "videos": ("video",),
+    "all": ("image", "video", "audio"),
+}
+
+
+def media_kind(name):
+    ext = os.path.splitext(name)[1].lower()
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    return None
+
+
+def list_source_images(dirs, kinds=("image",)):
+    """Media files sitting directly inside each source folder (not recursive),
+    limited to `kinds` ("image", "video", "audio"). Returns a list of dicts:
+    path, name, src (folder), mtime, size, kind."""
+    kinds = set(kinds)
     out, seen = [], set()
     for d in dirs:
         if not d:
@@ -2758,7 +2801,10 @@ def list_source_images(dirs):
             with os.scandir(d) as it:
                 for e in it:
                     try:
-                        if not e.is_file(follow_symlinks=True) or not is_image(e.name):
+                        if not e.is_file(follow_symlinks=True):
+                            continue
+                        kind = media_kind(e.name)
+                        if kind not in kinds:
                             continue
                         norm = _norm_path(e.path)
                         if norm in seen:
@@ -2766,7 +2812,8 @@ def list_source_images(dirs):
                         seen.add(norm)
                         st = e.stat()
                         out.append({"path": os.path.normpath(e.path), "name": e.name,
-                                    "src": d, "mtime": st.st_mtime, "size": st.st_size})
+                                    "src": d, "mtime": st.st_mtime, "size": st.st_size,
+                                    "kind": kind})
                     except OSError:
                         continue
         except OSError:
@@ -2782,6 +2829,12 @@ def sort_source_images(items, how):
     else:  # newest first
         items.sort(key=lambda x: (-x["mtime"], x["name"].casefold()))
     return items
+
+
+def fmt_duration(ms):
+    s = max(0, int(ms or 0) // 1000)
+    h, m, s = s // 3600, (s // 60) % 60, s % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def _raw_embedded_preview(path):
@@ -2940,6 +2993,236 @@ class PreviewLoader:
         self._pool.shutdown(wait=False)
 
 
+class VideoFrameGrabber(QObject):
+    """Grabs one representative frame from a video for grid tiles and drag
+    pictures, using Qt Multimedia (FFmpeg backend). One file at a time on the
+    GUI thread. It never leaves a file open: the source is cleared after every
+    grab, and release(paths) aborts a grab in progress before a move/delete
+    (Windows refuses to move or delete a file another handle has open).
+
+    Strategy: seek ~10% in (skips black lead-in frames); if no frame arrives
+    quickly, retry from the very start without seeking (some containers, e.g.
+    MPEG-TS, don't seek well); give up after that -> None (placeholder card)."""
+    grabbed = Signal(str, object, int)       # path, QImage or None, duration ms
+
+    SEEK_WAIT_MS = 1800
+    START_WAIT_MS = 2600
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._queue = []
+        self._busy = None             # path being grabbed
+        self._player = None
+        self._sink = None
+        self._token = 0
+        self._seek = True
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_timeout)
+
+    def busy_path(self):
+        return self._busy
+
+    def pending(self):
+        return list(self._queue) + ([self._busy] if self._busy else [])
+
+    def request(self, path, front=False):
+        if not HAVE_MULTIMEDIA:
+            QTimer.singleShot(0, lambda: self.grabbed.emit(path, None, 0))
+            return
+        if path == self._busy or path in self._queue:
+            if front and path in self._queue:
+                self._queue.remove(path)
+                self._queue.insert(0, path)
+            return
+        if front:
+            self._queue.insert(0, path)
+        else:
+            self._queue.append(path)
+        QTimer.singleShot(0, self._next)
+
+    def release(self, paths):
+        """Make sure none of `paths` is (or will be) held open by the grabber."""
+        norms = {_norm_path(p) for p in paths}
+        self._queue = [p for p in self._queue if _norm_path(p) not in norms]
+        if self._busy and _norm_path(self._busy) in norms:
+            self._teardown()
+            QTimer.singleShot(0, self._next)
+
+    def cancel_all(self):
+        self._queue.clear()
+        if self._busy:
+            self._teardown()
+
+    def _next(self):
+        if self._busy or not self._queue:
+            return
+        self._start(self._queue.pop(0), seek=True)
+
+    def _start(self, path, seek):
+        self._token += 1
+        tok = self._token
+        self._busy = path
+        self._seek = seek
+        self._player = QMediaPlayer(self)
+        self._sink = QVideoSink(self)
+        self._player.setVideoOutput(self._sink)     # no audio output: silent
+        self._sink.videoFrameChanged.connect(lambda f, t=tok: self._on_frame(t, f))
+        self._player.mediaStatusChanged.connect(lambda s, t=tok: self._on_status(t, s))
+        self._player.errorOccurred.connect(lambda *_a, t=tok: self._finish(t, None))
+        self._timer.start(self.SEEK_WAIT_MS if seek else self.START_WAIT_MS)
+        self._player.setSource(QUrl.fromLocalFile(path))
+
+    def _on_status(self, tok, st):
+        if tok != self._token or self._player is None:
+            return
+        if st == QMediaPlayer.LoadedMedia:
+            d = self._player.duration()
+            if self._seek and d > 2000:
+                self._player.setPosition(int(min(d * 0.1, 3000)))
+            self._player.play()
+        elif st == QMediaPlayer.InvalidMedia:
+            self._finish(tok, None)
+
+    def _on_frame(self, tok, frame):
+        if tok != self._token or not frame.isValid():
+            return
+        img = frame.toImage()
+        if img.isNull():
+            return
+        if max(img.width(), img.height()) > GRID_THUMB_SIDE:
+            img = img.scaled(GRID_THUMB_SIDE, GRID_THUMB_SIDE, Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
+        self._finish(tok, img)
+
+    def _on_timeout(self):
+        if not self._busy:
+            return
+        path, tok = self._busy, self._token
+        if self._seek:
+            self._teardown()
+            self._start(path, seek=False)        # second try: from the start
+        else:
+            self._finish(tok, None)
+
+    def _finish(self, tok, img):
+        if tok != self._token or not self._busy:
+            return
+        path = self._busy
+        dur = self._player.duration() if self._player is not None else 0
+        self._teardown()
+        self.grabbed.emit(path, img, int(dur or 0))
+        QTimer.singleShot(0, self._next)
+
+    def _teardown(self):
+        self._timer.stop()
+        self._token += 1                         # ignore anything still queued
+        if self._player is not None:
+            try:
+                self._player.stop()
+                self._player.setSource(QUrl())   # closes the file
+            except Exception:
+                pass
+            self._player.deleteLater()
+        if self._sink is not None:
+            self._sink.deleteLater()
+        self._player = self._sink = None
+        self._busy = None
+
+
+class StagePlayer(QObject):
+    """Plays the video (or audio file) shown in Interactive Mode's Single view.
+    Frames go to the ImageStage through `frame`, so dragging, painting and the
+    focus ring work exactly as for images. Starts muted and loops.
+    The audio output is created lazily - only when sound is first wanted - so
+    muted video never touches the system audio stack."""
+    frame = Signal(str, object)              # path, QImage
+    playingChanged = Signal(bool)
+    progress = Signal(int, int)              # position ms, duration ms
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path = None
+        self._player = None
+        self._sink = None
+        self._audio = None
+        if not HAVE_MULTIMEDIA:
+            return
+        self._player = QMediaPlayer(self)
+        self._sink = QVideoSink(self)
+        self._player.setVideoOutput(self._sink)   # no audio output yet: silent
+        self._player.setLoops(QMediaPlayer.Infinite)
+        self._sink.videoFrameChanged.connect(self._on_frame)
+        self._player.playbackStateChanged.connect(
+            lambda s: self.playingChanged.emit(s == QMediaPlayer.PlayingState))
+        self._player.positionChanged.connect(
+            lambda pos: self.progress.emit(int(pos), int(self._player.duration())))
+        self._player.errorOccurred.connect(
+            lambda *_a: self.failed.emit(self.path or ""))
+
+    def available(self):
+        return self._player is not None
+
+    def play_file(self, path, autoplay=True, muted=True):
+        if not self.available():
+            return False
+        if self.path != path:
+            self.release()
+            self.path = path
+            self.set_muted(muted)
+            self._player.setSource(QUrl.fromLocalFile(path))
+        if autoplay:
+            self._player.play()
+        return True
+
+    def toggle(self):
+        if not self.available() or not self.path:
+            return
+        if self._player.playbackState() == QMediaPlayer.PlayingState:
+            self._player.pause()
+        else:
+            self._player.play()
+
+    def is_playing(self):
+        return self.available() and \
+            self._player.playbackState() == QMediaPlayer.PlayingState
+
+    def _ensure_audio(self):
+        if self._audio is None:
+            self._audio = QAudioOutput(self)
+            self._player.setAudioOutput(self._audio)
+        return self._audio
+
+    def set_muted(self, muted):
+        if not self.available():
+            return
+        if not muted:
+            self._ensure_audio().setMuted(False)
+        elif self._audio is not None:
+            self._audio.setMuted(True)
+
+    def has_audio_output(self):
+        return self._audio is not None
+
+    def duration(self):
+        return int(self._player.duration()) if self.available() else 0
+
+    def release(self):
+        """Stop and close the file, so it can be moved or deleted."""
+        if self.available() and self.path:
+            self._player.stop()
+            self._player.setSource(QUrl())
+        self.path = None
+
+    def _on_frame(self, f):
+        if not self.path or not f.isValid():
+            return
+        img = f.toImage()
+        if not img.isNull():
+            self.frame.emit(self.path, img)
+
+
 class ImageStage(QWidget):
     """The big image on the left. Click-and-drag it onto a destination folder.
     Arrow keys / mouse wheel step through the source images."""
@@ -2948,6 +3231,8 @@ class ImageStage(QWidget):
     openRequested = Signal(str)
     dragStarted = Signal(str)
     deleteRequested = Signal()
+    clicked = Signal()               # released without dragging (video: play/pause)
+    playToggleRequested = Signal()   # Space on a video / audio item
 
     def __init__(self):
         super().__init__()
@@ -2955,9 +3240,9 @@ class ImageStage(QWidget):
         self.setMinimumSize(320, 240)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.OpenHandCursor)
-        self.setToolTip("Drag this image onto a folder on the right to file it.\n"
-                        "\u2190 / \u2192 or the mouse wheel step through images; "
-                        "double-click opens it.")
+        self.setToolTip("Drag this onto a folder on the right to file it.\n"
+                        "\u2190 / \u2192 or the mouse wheel step through items; "
+                        "double-click opens it.\nVideos: click or Space to play/pause.")
         self._path = None
         self._state = "empty"         # empty | loading | image | nopreview
         self._message = ""
@@ -2968,8 +3253,14 @@ class ImageStage(QWidget):
         self._movie_buf = None
         self._press = None
         self._wheel_acc = 0
+        self._media = None            # None | "video" | "audio"
+        self._vimg = None             # latest video frame (QImage)
+        self._paused = False
+        self._note = ""
 
     # ---- state ----
+    def media_kind(self):
+        return self._media
     def current_path(self):
         return self._path
 
@@ -2985,6 +3276,30 @@ class ImageStage(QWidget):
         self._pix = None
         self._scaled = None
         self._scaled_key = None
+        self._media = None
+        self._vimg = None
+        self._paused = False
+        self._note = ""
+
+    def show_video(self, path):
+        """Prepare for frames of `path` (delivered with set_video_frame)."""
+        self._reset()
+        self._path = path
+        self._media = "video"
+        self._state = "loading"
+        self.setCursor(Qt.OpenHandCursor)
+        self.update()
+
+    def set_video_frame(self, path, image):
+        if path != self._path or self._media != "video":
+            return
+        self._vimg = image
+        self._state = "image"
+        self.update()
+
+    def set_paused(self, paused):
+        self._paused = bool(paused)
+        self.update()
 
     def show_empty(self, message):
         self._reset()
@@ -3035,9 +3350,11 @@ class ImageStage(QWidget):
         self.setCursor(Qt.OpenHandCursor)
         return True
 
-    def show_no_preview(self, path):
+    def show_no_preview(self, path, media=None, note=""):
         self._reset()
         self._path = path
+        self._media = media
+        self._note = note
         self._state = "nopreview"
         self.setCursor(Qt.OpenHandCursor)
         self.update()
@@ -3049,6 +3366,8 @@ class ImageStage(QWidget):
     def _current_pixmap(self):
         if self._movie is not None:
             return self._movie.currentPixmap()
+        if self._vimg is not None:
+            return QPixmap.fromImage(self._vimg)
         return self._pix
 
     # ---- painting ----
@@ -3061,7 +3380,17 @@ class ImageStage(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.fillRect(self.rect(), QColor("#0a0d12"))
         area = self._image_rect()
-        if self._state == "image":
+        if self._state == "image" and self._vimg is not None:
+            # video frame: draw straight from the QImage (no per-frame pixmap cache)
+            img = self._vimg
+            sz = img.size().scaled(area.size(), Qt.KeepAspectRatio)
+            tgt = QRect(area.x() + (area.width() - sz.width()) // 2,
+                        area.y() + (area.height() - sz.height()) // 2,
+                        sz.width(), sz.height())
+            p.drawImage(tgt, img)
+            if self._paused:
+                self._paint_play_badge(p, tgt.center(), 34)
+        elif self._state == "image":
             src = self._current_pixmap()
             if src is not None and not src.isNull():
                 dpr = self.devicePixelRatioF()
@@ -3094,15 +3423,16 @@ class ImageStage(QWidget):
             f.setBold(True)
             p.setFont(f)
             p.setPen(QColor("#93c5fd"))
-            p.drawText(card.adjusted(0, 24, 0, -ch // 2), Qt.AlignCenter, ext)
+            icon = {"audio": "\u266b  ", "video": "\u25b6  "}.get(self._media, "")
+            p.drawText(card.adjusted(0, 24, 0, -ch // 2), Qt.AlignCenter, icon + ext)
             f2 = QFont(self.font())
             f2.setPointSize(10)
             p.setFont(f2)
             p.setPen(QColor("#cbd5e1"))
+            note = self._note or ("No preview available for this format \u2014\n"
+                                  "you can still drag it onto a folder to file it.")
             p.drawText(card.adjusted(16, ch // 2, -16, -16), Qt.AlignHCenter | Qt.TextWordWrap,
-                       f"{os.path.basename(self._path or '')}\n\n"
-                       "No preview available for this format \u2014\n"
-                       "you can still drag it onto a folder to file it.")
+                       f"{os.path.basename(self._path or '')}\n\n{note}")
         else:
             p.setPen(QColor("#7b8696"))
             f = QFont(self.font())
@@ -3115,6 +3445,18 @@ class ImageStage(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(self.rect().adjusted(1, 1, -2, -2), 10, 10)
         p.end()
+
+    def _paint_play_badge(self, p, center, r):
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 150))
+        p.drawEllipse(center, r, r)
+        p.setBrush(QColor("#ffffff"))
+        tri = QPainterPath()
+        tri.moveTo(center.x() - r * 0.32, center.y() - r * 0.45)
+        tri.lineTo(center.x() - r * 0.32, center.y() + r * 0.45)
+        tri.lineTo(center.x() + r * 0.5, center.y())
+        tri.closeSubpath()
+        p.drawPath(tri)
 
     def resizeEvent(self, e):
         self._scaled = None
@@ -3129,9 +3471,12 @@ class ImageStage(QWidget):
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
+        was_click = self._press is not None and e.button() == Qt.LeftButton
         self._press = None
         if self._path:
             self.setCursor(Qt.OpenHandCursor)
+            if was_click and self._media:
+                self.clicked.emit()          # click a video/audio item = play/pause
         super().mouseReleaseEvent(e)
 
     def mouseMoveEvent(self, e):
@@ -3196,7 +3541,9 @@ class ImageStage(QWidget):
 
     def keyPressEvent(self, e):
         k = e.key()
-        if k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp, Qt.Key_Backspace):
+        if k == Qt.Key_Space and self._media and self._path:
+            self.playToggleRequested.emit()  # Space = play/pause on media
+        elif k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp, Qt.Key_Backspace):
             self.prevRequested.emit()
         elif k in (Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown, Qt.Key_Space):
             self.nextRequested.emit()
@@ -3480,13 +3827,13 @@ class GridCell(QWidget):
     dragStart = Signal(int)
     doubleClicked = Signal(int)
 
-    CAPTION_H = 24
+    CAPTION_H = 20
 
     def __init__(self, slot):
         super().__init__()
         self.slot = slot
         self.setObjectName("gridCell")
-        self.setMinimumSize(110, 96)
+        self.setMinimumSize(84, 72)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.OpenHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -3500,8 +3847,11 @@ class GridCell(QWidget):
         self.focused = False
         self._press = None
         self._dragged = False
+        self.kind = "image"
+        self.duration = 0
 
     def clear(self):
+        self.kind, self.duration = "image", 0
         self.path, self.name, self.state = None, "", "empty"
         self._pix = self._scaled = self._scaled_key = None
         self.selected = self.focused = False
@@ -3509,7 +3859,8 @@ class GridCell(QWidget):
         self.setCursor(Qt.ArrowCursor)
         self.update()
 
-    def set_item(self, path, name, image, state):
+    def set_item(self, path, name, image, state, kind="image", duration=0):
+        self.kind, self.duration = kind, duration
         if path != self.path or state != self.state or (
                 image is not None and self._pix is None):
             self._pix = QPixmap.fromImage(image) if image is not None else None
@@ -3524,7 +3875,7 @@ class GridCell(QWidget):
         return self._pix
 
     def _image_rect(self):
-        return self.rect().adjusted(8, 8, -8, -(8 + self.CAPTION_H))
+        return self.rect().adjusted(6, 6, -6, -(6 + self.CAPTION_H))
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -3546,23 +3897,27 @@ class GridCell(QWidget):
             sc = self._scaled
             w = sc.width() / sc.devicePixelRatio()
             h = sc.height() / sc.devicePixelRatio()
-            p.drawPixmap(int(area.x() + (area.width() - w) / 2),
-                         int(area.y() + (area.height() - h) / 2), sc)
+            ix = int(area.x() + (area.width() - w) / 2)
+            iy = int(area.y() + (area.height() - h) / 2)
+            p.drawPixmap(ix, iy, sc)
+            if self.kind == "video":
+                self._video_badge(p, QRect(ix, iy, int(w), int(h)))
         elif self.state == "nopreview":
             ext = os.path.splitext(self.path or "")[1].upper().lstrip(".") or "FILE"
+            icon = {"audio": "\u266b ", "video": "\u25b6 "}.get(self.kind, "")
             f = QFont(self.font())
-            f.setPointSize(18)
+            f.setPointSize(16)
             f.setBold(True)
             p.setFont(f)
             p.setPen(QColor("#93c5fd"))
-            p.drawText(area, Qt.AlignCenter, ext)
+            p.drawText(area, Qt.AlignCenter, icon + ext)
         elif self.state == "loading":
             p.setPen(QColor("#5b6574"))
             p.drawText(area, Qt.AlignCenter, "Loading\u2026")
         if self.state != "empty":
             cap = QRect(r.x() + 8, r.bottom() - self.CAPTION_H - 2, r.width() - 16, self.CAPTION_H)
             f2 = QFont(self.font())
-            f2.setPointSize(9)
+            f2.setPointSize(8)
             p.setFont(f2)
             p.setPen(QColor("#e5e7eb" if self.selected else "#aab3c0"))
             p.drawText(cap, Qt.AlignCenter,
@@ -3571,8 +3926,8 @@ class GridCell(QWidget):
             p.setPen(QPen(QColor("#3b82f6"), 4))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(self.rect().adjusted(3, 3, -3, -3), 10, 10)
-            d = 24
-            badge = QRect(self.width() - d - 10, 10, d, d)
+            d = 22
+            badge = QRect(self.width() - d - 9, 9, d, d)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#2563eb"))
             p.drawEllipse(badge)
@@ -3584,6 +3939,21 @@ class GridCell(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 10, 10)
         p.end()
+
+    def _video_badge(self, p, img_rect):
+        """'> 1:23' pill in the thumbnail's bottom-left corner."""
+        txt = "\u25b6" + (f" {fmt_duration(self.duration)}" if self.duration else "")
+        f = QFont(self.font())
+        f.setPointSize(8)
+        f.setBold(True)
+        p.setFont(f)
+        tw = QFontMetrics(f).horizontalAdvance(txt) + 12
+        pill = QRect(img_rect.x() + 5, img_rect.bottom() - 22, tw, 18)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 170))
+        p.drawRoundedRect(pill, 9, 9)
+        p.setPen(QColor("#ffffff"))
+        p.drawText(pill, Qt.AlignCenter, txt)
 
     def resizeEvent(self, e):
         self._scaled = None
@@ -3619,9 +3989,10 @@ class GridCell(QWidget):
 
 
 class ImageGrid(QWidget):
-    """Interactive Mode's Multiple view: up to GRID_ROWS x GRID_COLS images.
+    """Interactive Mode's Multiple view: rows x cols tiles (3 x 3 by default).
     Owns keyboard handling; the panel owns all state."""
-    moveFocus = Signal(int)          # +-1 (left/right) or +-GRID_COLS (up/down)
+    moveFocus = Signal(int)          # +-1 (left/right) or +-cols (up/down)
+    cellsRebuilt = Signal()          # set_shape() replaced the tiles
     pageRequested = Signal(int)      # +-1
     toggleFocused = Signal()
     selectPage = Signal()
@@ -3629,23 +4000,40 @@ class ImageGrid(QWidget):
     deleteRequested = Signal()
     openFocused = Signal()
 
-    def __init__(self):
+    def __init__(self, rows=3, cols=3):
         super().__init__()
         self.setObjectName("imageGrid")
         self.setFocusPolicy(Qt.StrongFocus)
-        g = QGridLayout(self)
-        g.setContentsMargins(0, 0, 0, 0)
-        g.setSpacing(10)
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setSpacing(8)
         self.cells = []
-        for i in range(GRID_ROWS * GRID_COLS):
-            c = GridCell(i)
-            g.addWidget(c, i // GRID_COLS, i % GRID_COLS)
-            self.cells.append(c)
-        for r in range(GRID_ROWS):
-            g.setRowStretch(r, 1)
-        for col in range(GRID_COLS):
-            g.setColumnStretch(col, 1)
+        self.rows = self.cols = 0
         self._wheel_acc = 0
+        self.set_shape(rows, cols)
+
+    def set_shape(self, rows, cols):
+        if (rows, cols) == (self.rows, self.cols) and self.cells:
+            return
+        for c in self.cells:
+            self._grid.removeWidget(c)
+            c.setParent(None)
+            c.deleteLater()
+        for r in range(self.rows):              # only rows/cols that exist
+            self._grid.setRowStretch(r, 0)
+        for col in range(self.cols):
+            self._grid.setColumnStretch(col, 0)
+        self.rows, self.cols = rows, cols
+        self.cells = []
+        for i in range(rows * cols):
+            c = GridCell(i)
+            self._grid.addWidget(c, i // cols, i % cols)
+            self.cells.append(c)
+        for r in range(rows):
+            self._grid.setRowStretch(r, 1)
+        for col in range(cols):
+            self._grid.setColumnStretch(col, 1)
+        self.cellsRebuilt.emit()
 
     def wheelEvent(self, e):
         self._wheel_acc += e.angleDelta().y()
@@ -3664,9 +4052,9 @@ class ImageGrid(QWidget):
         elif k == Qt.Key_Right:
             self.moveFocus.emit(+1)
         elif k == Qt.Key_Up:
-            self.moveFocus.emit(-GRID_COLS)
+            self.moveFocus.emit(-self.cols)
         elif k == Qt.Key_Down:
-            self.moveFocus.emit(+GRID_COLS)
+            self.moveFocus.emit(+self.cols)
         elif k == Qt.Key_PageUp:
             self.pageRequested.emit(-1)
         elif k == Qt.Key_PageDown:
@@ -3704,7 +4092,7 @@ class InteractivePanel(QWidget):
         # Multiple view state
         self.layout_mode = "multi" if win.settings.get("interactive_layout") == "multi" \
             else "single"
-        self.page_start = 0           # images[page_start : page_start + GRID_SIZE] shown
+        self.page_start = 0           # images[page_start : page_start + self.grid_n] shown
         self.selected = set()         # normalized paths Ctrl/Shift/clicked in the grid
         self._anchor = None           # index Shift+click ranges start from
         self._grid_cache = OrderedDict()
@@ -3713,6 +4101,15 @@ class InteractivePanel(QWidget):
         self.loader.signals.loaded.connect(self._on_loaded)
         self.grid_loader = PreviewLoader(max_side=GRID_THUMB_SIDE)
         self.grid_loader.signals.loaded.connect(self._on_grid_loaded)
+        # videos: a frame grabber for tiles, a player for the Single view
+        self._durations = {}          # path -> duration ms (from frame grabs / playback)
+        self.grabber = VideoFrameGrabber(self)
+        self.grabber.grabbed.connect(self._on_grabbed)
+        self.player = StagePlayer(self)
+        self.player.frame.connect(lambda p, img: self.stage.set_video_frame(p, img))
+        self.player.playingChanged.connect(self._on_playing)
+        self.player.progress.connect(self._on_progress)
+        self.player.failed.connect(self._on_player_failed)
 
         self.watcher = QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self._schedule_refresh)
@@ -3744,12 +4141,30 @@ class InteractivePanel(QWidget):
         self.layout_btn.setCursor(Qt.PointingHandCursor)
         self.layout_btn.clicked.connect(self.toggle_layout)
         head.addWidget(self.layout_btn, 0)
+        self.grid_combo = QComboBox()
+        self.grid_combo.setToolTip("How many tiles the Multiple view shows at once")
+        for r, c in GRID_SHAPES:
+            self.grid_combo.addItem(f"{r * c} tiles  ({r}\u00d7{c})", f"{r}x{c}")
+        gi = self.grid_combo.findData(self.win.settings.get("interactive_grid", DEFAULT_GRID))
+        self.grid_combo.setCurrentIndex(gi if gi >= 0 else
+                                        self.grid_combo.findData(DEFAULT_GRID))
+        self.grid_combo.currentIndexChanged.connect(self._grid_shape_changed)
+        head.addWidget(self.grid_combo, 0)
         self.src_combo = QComboBox()
         self.src_combo.setMinimumWidth(170)
         self.src_combo.setToolTip("Show images from every source folder, or just one")
         self.src_combo.currentIndexChanged.connect(lambda _i: self.refresh_sources())
         head.addWidget(self.src_combo, 0)
         head.addStretch(1)
+        self.type_combo = QComboBox()
+        self.type_combo.setToolTip("Which kinds of files to show from the source folders")
+        for label, key in (("Images & videos", "visual"), ("Images only", "images"),
+                           ("Videos only", "videos"), ("All media (+ audio)", "all")):
+            self.type_combo.addItem(label, key)
+        ti = self.type_combo.findData(self.win.settings.get("interactive_types", "visual"))
+        self.type_combo.setCurrentIndex(max(0, ti))
+        self.type_combo.currentIndexChanged.connect(self._types_changed)
+        head.addWidget(self.type_combo, 0)
         self.sort_combo = QComboBox()
         for label, key in (("Newest first", "newest"), ("Oldest first", "oldest"),
                            ("Name A\u2013Z", "name")):
@@ -3783,13 +4198,13 @@ class InteractivePanel(QWidget):
         self.stage.nextRequested.connect(lambda: self.step(+1))
         self.stage.openRequested.connect(self._open_image)
         self.stage.deleteRequested.connect(self.delete_current)
+        self.stage.clicked.connect(self.toggle_play)
+        self.stage.playToggleRequested.connect(self.toggle_play)
 
-        self.grid = ImageGrid()
-        for c in self.grid.cells:
-            c.pressed.connect(self._cell_pressed)
-            c.clicked.connect(self._cell_clicked)
-            c.dragStart.connect(self._cell_drag)
-            c.doubleClicked.connect(self._cell_open)
+        rows, cols = self._grid_shape()
+        self.grid = ImageGrid(rows, cols)
+        self._wire_cells()
+        self.grid.cellsRebuilt.connect(self._wire_cells)
         self.grid.moveFocus.connect(self.move_focus)
         self.grid.pageRequested.connect(self.page)
         self.grid.toggleFocused.connect(self._toggle_focused)
@@ -3826,6 +4241,22 @@ class InteractivePanel(QWidget):
         self.next_btn = QPushButton("Next  \u25b6")
         self.next_btn.clicked.connect(lambda: self.step(+1))
         nav.addWidget(self.next_btn)
+        nav.addSpacing(8)
+        self.play_btn = QPushButton("\u275a\u275a  Pause")
+        self.play_btn.setObjectName("mediaBtn")
+        self.play_btn.setToolTip("Play / pause (click the video or press Space)")
+        self.play_btn.clicked.connect(self.toggle_play)
+        nav.addWidget(self.play_btn)
+        self.mute_btn = QPushButton()
+        self.mute_btn.setObjectName("mediaBtn")
+        self.mute_btn.setFixedWidth(40)
+        self.mute_btn.clicked.connect(self.toggle_mute)
+        nav.addWidget(self.mute_btn)
+        self.time_lbl = QLabel("")
+        self.time_lbl.setObjectName("activeHint")
+        nav.addWidget(self.time_lbl)
+        self._set_media_controls(None)
+        self._apply_mute_button()
         nav.addStretch(1)
         self.last_lbl = QLabel("")
         self.last_lbl.setObjectName("activeHint")
@@ -3900,6 +4331,109 @@ class InteractivePanel(QWidget):
         self._apply_layout_button()
         self.refresh_hint()
 
+    # ---------------- grid shape ----------------
+    def _grid_shape(self):
+        key = str(self.win.settings.get("interactive_grid", DEFAULT_GRID))
+        try:
+            r, c = (int(x) for x in key.lower().split("x"))
+            if (r, c) in GRID_SHAPES:
+                return r, c
+        except (ValueError, TypeError):
+            pass
+        r, c = (int(x) for x in DEFAULT_GRID.split("x"))
+        return r, c
+
+    @property
+    def grid_n(self):
+        return self.grid.rows * self.grid.cols if hasattr(self, "grid") else 9
+
+    def _wire_cells(self):
+        for c in self.grid.cells:
+            c.pressed.connect(self._cell_pressed)
+            c.clicked.connect(self._cell_clicked)
+            c.dragStart.connect(self._cell_drag)
+            c.doubleClicked.connect(self._cell_open)
+
+    def _grid_shape_changed(self, _i):
+        key = self.grid_combo.currentData() or DEFAULT_GRID
+        self.win.settings["interactive_grid"] = key
+        self.win._save()
+        r, c = (int(x) for x in key.split("x"))
+        self.grid.set_shape(r, c)
+        self._apply_layout_button()
+        if self.is_multi():
+            self.show_current()
+            self._focus_view()
+
+    # ---------------- media types / playback ----------------
+    def _types_changed(self, _i):
+        self.win.settings["interactive_types"] = self.type_combo.currentData() or "visual"
+        self.win._save()
+        self.refresh_sources()
+
+    def _kinds(self):
+        return SOURCE_TYPE_KINDS.get(self.type_combo.currentData() or "visual",
+                                     SOURCE_TYPE_KINDS["visual"])
+
+    def _set_media_controls(self, kind):
+        on = kind in ("video", "audio") and self.player.available()
+        for wdg in (self.play_btn, self.mute_btn, self.time_lbl):
+            wdg.setVisible(on)
+        if not on:
+            self.time_lbl.setText("")
+
+    def _apply_mute_button(self):
+        muted = bool(self.win.settings.get("video_muted", True))
+        self.mute_btn.setText("\U0001F507" if muted else "\U0001F50A")
+        self.mute_btn.setToolTip("Sound is off \u2014 click to unmute" if muted
+                                 else "Sound is on \u2014 click to mute")
+
+    def toggle_mute(self):
+        muted = not bool(self.win.settings.get("video_muted", True))
+        self.win.settings["video_muted"] = muted
+        self.win._save()
+        self.player.set_muted(muted)
+        self._apply_mute_button()
+
+    def toggle_play(self):
+        if self.player.path and self.player.path == self.current_path():
+            self.player.toggle()
+        elif self.current_path() and self.stage.media_kind():
+            self.player.play_file(self.current_path(), autoplay=True,
+                                  muted=bool(self.win.settings.get("video_muted", True)))
+
+    def _on_playing(self, playing):
+        self.play_btn.setText("\u275a\u275a  Pause" if playing else "\u25b6  Play")
+        self.stage.set_paused(not playing)
+
+    def _on_progress(self, pos, dur):
+        if dur > 0 and self.player.path:
+            self._durations[self.player.path] = dur
+            self.time_lbl.setText(f"{fmt_duration(pos)} / {fmt_duration(dur)}")
+
+    def _on_player_failed(self, path):
+        if path and path == self.stage.current_path():
+            kind = self.stage.media_kind()
+            self.player.release()
+            self.stage.show_no_preview(path, kind, "This file can't be played here \u2014\n"
+                                                   "you can still drag it onto a folder.")
+            self._set_media_controls(None)
+
+    def release_media(self, paths):
+        """Let go of any of `paths` the player or frame grabber has open, so
+        Windows will allow them to be moved or deleted."""
+        norms = {_norm_path(p) for p in paths}
+        if self.player.path and _norm_path(self.player.path) in norms:
+            self.player.release()
+        self.grabber.release(paths)
+
+    def _on_grabbed(self, path, img, dur):
+        if self.win._closing:
+            return
+        if dur:
+            self._durations[path] = dur
+        self._on_grid_loaded(path, img)
+
     # ---------------- Single / Multiple ----------------
     def is_multi(self):
         return self.layout_mode == "multi"
@@ -3910,13 +4444,15 @@ class InteractivePanel(QWidget):
         # the label names the view you're in
         self.layout_btn.setText("\u25a6  Multiple" if multi else "\u25a2  Single")
         self.layout_btn.setToolTip(
-            "Showing up to 6 images. Click a tile to select it, Ctrl+click to add "
-            "more, then drag them onto a folder together.\nClick to go back to one "
-            "big image." if multi else
-            "Showing one big image. Click to show up to 6 at a time "
+            f"Showing up to {self.grid_n} at a time. Click a tile to select it, "
+            "Ctrl+click to add more, then drag them onto a folder together.\nClick to "
+            "go back to one big image." if multi else
+            f"Showing one big image. Click to show up to {self.grid_n} at a time "
             "(Ctrl+click several and drag them together).")
-        self.next_btn.setText("Next 6  \u25b6" if multi else "Next  \u25b6")
-        self.prev_btn.setText("\u25c0  Prev 6" if multi else "\u25c0  Prev")
+        n = self.grid_n
+        self.next_btn.setText(f"Next {n}  \u25b6" if multi else "Next  \u25b6")
+        self.prev_btn.setText(f"\u25c0  Prev {n}" if multi else "\u25c0  Prev")
+        self.grid_combo.setVisible(multi)
 
     def toggle_layout(self):
         self.set_layout("single" if self.is_multi() else "multi")
@@ -3953,6 +4489,8 @@ class InteractivePanel(QWidget):
 
     def deactivate(self):
         self._active = False
+        self.player.release()
+        self.grabber.cancel_all()
         dirs = self.watcher.directories()
         if dirs:
             self.watcher.removePaths(dirs)
@@ -4019,7 +4557,7 @@ class InteractivePanel(QWidget):
         still exists (else the one that slid into its slot)."""
         keep = keep_path or self.current_path()
         dirs = self._active_dirs()
-        items = [x for x in list_source_images(dirs)
+        items = [x for x in list_source_images(dirs, self._kinds())
                  if _norm_path(x["path"]) not in self._in_flight]
         sort_source_images(items, self.sort_combo.currentData() or "newest")
         self.images = items
@@ -4035,6 +4573,8 @@ class InteractivePanel(QWidget):
         for k in [k for k in self._grid_cache if _norm_path(k) not in live]:
             self._grid_cache.pop(k, None)
         self.selected &= live
+        if self.player.path and _norm_path(self.player.path) not in live:
+            self.player.release()
         if self._active:
             want = [d for d in self.source_dirs() if os.path.isdir(d)]
             have = self.watcher.directories()
@@ -4057,20 +4597,25 @@ class InteractivePanel(QWidget):
     def show_current(self):
         n = len(self.images)
         multi = self.is_multi()
-        self.prev_btn.setEnabled(n > (GRID_SIZE if multi else 1))
-        self.next_btn.setEnabled(n > (GRID_SIZE if multi else 1))
+        self.prev_btn.setEnabled(n > (self.grid_n if multi else 1))
+        self.next_btn.setEnabled(n > (self.grid_n if multi else 1))
         self.open_btn.setEnabled(n > 0)
         self.delete_btn.setEnabled(n > 0)
+        cur = self.images[self.index]["path"] if 0 <= self.index < n else None
+        if self.player.path and (multi or self.player.path != cur):
+            self.player.release()             # never keep a file open we're not showing
         if multi and n > 0:
+            self._set_media_controls(None)
             self._show_grid()
             return
         self.view_stack.setCurrentWidget(self.stage)
         self.sel_lbl.setText("")
         if n == 0:
+            self._set_media_controls(None)
             names = ", ".join(os.path.basename(d.rstrip("\\/")) or d
                               for d in self._active_dirs()) or "none set"
             self.stage.show_empty(
-                "No images waiting in your source folders.\n\n"
+                "Nothing waiting in your source folders.\n\n"
                 f"Sources: {names}\n\n"
                 "Click \u201cSources\u2026\u201d to choose where images come from.")
             self.counter_lbl.setText("0 / 0")
@@ -4086,7 +4631,11 @@ class InteractivePanel(QWidget):
         self._meta_base = f"{src}  \u00b7  {human_bytes(it['size'])}  \u00b7  {when}"
         self.meta_lbl.setText(self._meta_base)
         self.meta_lbl.setToolTip(path)
-        if path.lower().endswith(".gif") and self.stage.show_movie(path):
+        kind = it.get("kind", "image")
+        self._set_media_controls(kind)
+        if kind in ("video", "audio"):
+            self._show_media(path, kind)
+        elif path.lower().endswith(".gif") and self.stage.show_movie(path):
             pass
         elif path in self._cache:
             self._display(path, self._cache[path])
@@ -4096,9 +4645,36 @@ class InteractivePanel(QWidget):
         # prefetch the neighbors so stepping feels instant
         for d in (1, -1, 2):
             if n > 1:
-                p2 = self.images[(self.index + d) % n]["path"]
-                if p2 not in self._cache and not p2.lower().endswith(".gif"):
+                it2 = self.images[(self.index + d) % n]
+                p2 = it2["path"]
+                if p2 not in self._cache and not p2.lower().endswith(".gif") \
+                        and it2.get("kind", "image") == "image":
                     self.loader.request(p2)
+
+    def _show_media(self, path, kind):
+        """Single view: play a video (frames drawn on the stage) or an audio
+        file (card + sound). Keeps playing if it's already the current one."""
+        muted = bool(self.win.settings.get("video_muted", True))
+        if not self.player.available():
+            self.stage.show_no_preview(path, kind, "Video preview needs Qt Multimedia \u2014\n"
+                                                   "you can still drag it onto a folder.")
+            self._set_media_controls(None)
+            return
+        if self.player.path == path and self.stage.current_path() == path \
+                and self.stage.media_kind() == kind:
+            return                           # already showing/playing this one
+        if kind == "video":
+            self.stage.show_video(path)
+            self.player.play_file(path, autoplay=bool(
+                self.win.settings.get("video_autoplay", True)), muted=muted)
+            if not self.player.is_playing():
+                self.stage.set_paused(True)
+        else:
+            self.stage.show_no_preview(path, "audio", "Audio file \u2014 press Play to listen.\n"
+                                                      "Drag it onto a folder to file it.")
+            self.player.play_file(path, autoplay=False, muted=False)
+        dur = self._durations.get(path)
+        self.time_lbl.setText(f"0:00 / {fmt_duration(dur)}" if dur else "")
 
     # ---------------- Multiple view ----------------
     def _show_grid(self):
@@ -4106,8 +4682,8 @@ class InteractivePanel(QWidget):
         self.view_stack.setCurrentWidget(self.grid)
         # always fill the grid when there are enough images (no lonely last
         # tile after images were filed/deleted - the earlier ones slide in)
-        self.page_start = max(0, min(self.page_start, n - GRID_SIZE))
-        if not (self.page_start <= self.index < self.page_start + GRID_SIZE) \
+        self.page_start = max(0, min(self.page_start, n - self.grid_n))
+        if not (self.page_start <= self.index < self.page_start + self.grid_n) \
                 or self.index >= n:
             self.index = self.page_start
         for slot, cell in enumerate(self.grid.cells):
@@ -4117,19 +4693,30 @@ class InteractivePanel(QWidget):
                 continue
             it = self.images[i]
             p = it["path"]
-            if p in self._grid_cache:
+            kind = it.get("kind", "image")
+            dur = self._durations.get(p, 0)
+            if kind == "audio":
+                cell.set_item(p, it["name"], None, "nopreview", kind)
+            elif p in self._grid_cache:
                 img = self._grid_cache[p]
-                cell.set_item(p, it["name"], img, "image" if img is not None else "nopreview")
+                cell.set_item(p, it["name"], img, "image" if img is not None else "nopreview",
+                              kind, dur)
             else:
-                cell.set_item(p, it["name"], None, "loading")
-                self.grid_loader.request(p)
+                cell.set_item(p, it["name"], None, "loading", kind, dur)
+                self._request_thumb(it, front=True)
         self._refresh_grid_marks()
         # prefetch the next page so paging feels instant
-        for i in range(self.page_start + GRID_SIZE,
-                       min(n, self.page_start + 2 * GRID_SIZE)):
-            p = self.images[i]["path"]
-            if p not in self._grid_cache:
-                self.grid_loader.request(p)
+        for i in range(self.page_start + self.grid_n,
+                       min(n, self.page_start + 2 * self.grid_n)):
+            it = self.images[i]
+            if it["path"] not in self._grid_cache and it.get("kind") != "audio":
+                self._request_thumb(it)
+
+    def _request_thumb(self, it, front=False):
+        if it.get("kind") == "video":
+            self.grabber.request(it["path"], front=front)
+        else:
+            self.grid_loader.request(it["path"])
 
     def _refresh_grid_marks(self):
         """Selection / focus outlines + the info line, without reloading tiles."""
@@ -4140,7 +4727,7 @@ class InteractivePanel(QWidget):
                 cell.selected = _norm_path(cell.path) in self.selected
                 cell.focused = (i == self.index)
                 cell.update()
-        last = min(n, self.page_start + GRID_SIZE)
+        last = min(n, self.page_start + self.grid_n)
         self.counter_lbl.setText(f"{self.page_start + 1}\u2013{last} / {n}")
         k = len(self.selected)
         self.sel_lbl.setText(f"\u2714 {k} selected" if k else "")
@@ -4164,20 +4751,21 @@ class InteractivePanel(QWidget):
             return
         for cell in self.grid.cells:
             if cell.path == path and cell.state == "loading":
-                cell.set_item(path, cell.name, img, "image" if img is not None else "nopreview")
+                cell.set_item(path, cell.name, img, "image" if img is not None else "nopreview",
+                              cell.kind, self._durations.get(path, 0))
                 cell.selected = _norm_path(path) in self.selected
                 cell.update()
 
     def page(self, delta):
         n = len(self.images)
-        if n <= GRID_SIZE:
+        if n <= self.grid_n:
             return
         if delta > 0:
-            self.page_start = self.page_start + GRID_SIZE \
-                if self.page_start + GRID_SIZE < n else 0
+            self.page_start = self.page_start + self.grid_n \
+                if self.page_start + self.grid_n < n else 0
         else:
-            self.page_start = max(0, self.page_start - GRID_SIZE) \
-                if self.page_start > 0 else max(0, n - GRID_SIZE)
+            self.page_start = max(0, self.page_start - self.grid_n) \
+                if self.page_start > 0 else max(0, n - self.grid_n)
         self.index = self.page_start
         self.show_current()
 
@@ -4187,12 +4775,12 @@ class InteractivePanel(QWidget):
         if not n:
             return
         self.index = (self.index + delta) % n
-        if self.index >= self.page_start + GRID_SIZE:
-            self.page_start = self.index - (self.index - self.page_start) % GRID_SIZE \
-                if self.index - self.page_start < 2 * GRID_SIZE else self.index
+        if self.index >= self.page_start + self.grid_n:
+            self.page_start = self.index - (self.index - self.page_start) % self.grid_n \
+                if self.index - self.page_start < 2 * self.grid_n else self.index
         elif self.index < self.page_start:
-            self.page_start = max(0, self.index - GRID_SIZE + 1) \
-                if self.page_start - self.index <= GRID_SIZE else self.index
+            self.page_start = max(0, self.index - self.grid_n + 1) \
+                if self.page_start - self.index <= self.grid_n else self.index
         self.show_current()
 
     def _cell_index(self, slot):
@@ -4241,7 +4829,7 @@ class InteractivePanel(QWidget):
 
     def select_page(self):
         self.selected |= {_norm_path(x["path"])
-                          for x in self.images[self.page_start:self.page_start + GRID_SIZE]}
+                          for x in self.images[self.page_start:self.page_start + self.grid_n]}
         self._refresh_grid_marks()
 
     def clear_selection(self):
@@ -4358,7 +4946,8 @@ class InteractivePanel(QWidget):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if r != QMessageBox.Yes:
                 return
-        # let go of anything holding the file (animated GIF player, cached image)
+        # let go of anything holding the file (GIF/video player, frame grab, cache)
+        self.release_media([path])
         self.stage.show_loading(path)
         self._cache.pop(path, None)
         try:
@@ -4402,6 +4991,7 @@ class InteractivePanel(QWidget):
         first = min((i for i, x in enumerate(self.images) if x["path"] in set(paths)),
                     default=self.index)
         done, failed, recycled = [], [], 0
+        self.release_media(paths)
         for p in paths:
             self._cache.pop(p, None)
             self._grid_cache.pop(p, None)
@@ -4454,9 +5044,14 @@ class InteractivePanel(QWidget):
         m = self._target_mapping(data)
         if m is None:
             return
+        # a playing video / thumbnail grab keeps its file open; Windows would
+        # then refuse the move, so let go first (resumed below if nothing moves)
+        self.release_media(paths)
         queued = self.win.handle_drop(m, paths)
         if queued:
             self.after_filed(paths, m.name)
+        else:
+            self.show_current()
 
     def _file_current_into(self, data):
         """Tree right-click "File here": the selection in Multiple view, else
@@ -4513,7 +5108,7 @@ class InteractivePanel(QWidget):
     def refresh_hint(self):
         mode = self.win.settings.get("mode", "move")
         verb = "move" if mode == "move" else "copy"
-        what = "an image (or your Ctrl+click selection)" if self.is_multi() else "the image"
+        what = "a tile (or your Ctrl+click selection)" if self.is_multi() else "the image or video"
         self.dest_hint.setText(
             f"Drag {what} onto any folder to {verb} it there. Hover over a "
             f"collapsed folder while dragging to open it. Right-click a folder for more.")
@@ -4697,6 +5292,11 @@ class InteractivePanel(QWidget):
         self.win.settings["interactive_split"] = [int(s) for s in self.splitter.sizes()]
 
     def shutdown(self):
+        try:
+            self.player.release()
+            self.grabber.cancel_all()
+        except Exception:
+            pass
         for ld in (self.loader, self.grid_loader):
             try:
                 ld.shutdown()
@@ -6655,6 +7255,7 @@ QMenu::item:selected { background: #2563eb; }
 QToolTip { background: #1f2532; color: #e5e7eb; border: 1px solid #2c3442; }
 #viewSeg { padding: 6px 12px; }
 #layoutToggle { padding: 6px 12px; font-weight: 700; }
+#mediaBtn { padding: 6px 10px; }
 #layoutToggle:checked { background: #1d4ed8; border: 1px solid #3b82f6; color: #ffffff; }
 #selCountLbl { color: #93c5fd; font-weight: 700; }
 #deleteBtn {
